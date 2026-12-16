@@ -39,7 +39,10 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashb
 ];
 
 export default function App() {
-  const [user, setUser] = useState<UserProfile | null>(null);
+  const [user, setUser] = useState<UserProfile | null>(() => {
+    const restored = authApi.restoreSession();
+    return restored ? restored.user : null;
+  });
   const [section, setSection] = useState<NavSection>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [dashboardSummary, setDashboardSummary] = useState<DashboardSummary | null>(null);
@@ -133,10 +136,13 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 dark:bg-[#091121] text-slate-900 dark:text-slate-100 flex">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-[#0B1528] text-slate-200 border-r border-slate-800">
-        <div className="flex h-16 items-center px-6 border-b border-white/10">
+        <div className="flex flex-col justify-center px-6 py-4 border-b border-white/10">
           <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
             Career Intelligence
           </span>
+          <p className="mt-0.5 text-[11px] leading-snug text-violet-300">
+            Your Skills. Your Potential. Your Career. Powered by AI.
+          </p>
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 py-5 space-y-1" aria-label="Primary navigation">
@@ -182,10 +188,15 @@ export default function App() {
             aria-hidden="true"
           />
           <aside className="relative z-10 flex w-72 max-w-[85vw] flex-col bg-[#0B1528] text-slate-200">
-            <div className="flex h-16 items-center justify-between px-5 border-b border-white/10">
-              <span className="font-display text-base font-bold text-white">
-                Career Intelligence
-              </span>
+            <div className="flex items-start justify-between px-5 py-4 border-b border-white/10">
+              <div>
+                <span className="block font-display text-base font-bold text-white">
+                  Career Intelligence
+                </span>
+                <p className="mt-0.5 text-[11px] leading-snug text-violet-300">
+                  Your Skills. Your Potential. Your Career. Powered by AI.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}

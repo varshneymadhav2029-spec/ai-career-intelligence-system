@@ -1,24 +1,41 @@
 import { extractText } from 'unpdf';
 
-export class PdfExtractionError extends Error {
-  statusCode = 400;
-}
+export class PdfExtractionError extends Error {}
 
 export interface ExtractedPdfContent {
   text: string;
   totalPages: number;
   hasExtractableText: boolean;
+  base64Data: string;
 }
 
-export function isPdfBuffer(buf: Buffer): boolean {
-  if (!buf || buf.length < 5) return false;
-  return buf.subarray(0, 5).toString('ascii') === '%PDF-';
+const MAX_PDF_BYTES = 12 * 1024 * 1024;
+
+export function isPdfBytes(bytes: Uint8Array): boolean {
+  if (!bytes || bytes.length < 5) return false;
+  // %PDF-
+  return (
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x2d
+  );
+}
+
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
 }
 
 export function cleanExtractedText(raw: string): string {
   if (!raw) return '';
 
-  // Remove null bytes, invalid lone surrogates, and non-printable ASCII control chars (keep \n, \r, \t)
   let cleaned = '';
   for (let i = 0; i < raw.length; i++) {
     const code = raw.charCodeAt(i);
@@ -50,20 +67,31 @@ export function cleanExtractedText(raw: string): string {
     .slice(0, 45000);
 }
 
-export async function extractAndCleanPdfText(pdfBuffer: Buffer): Promise<ExtractedPdfContent> {
-  if (!isPdfBuffer(pdfBuffer)) {
+export async function extractAndCleanPdfFile(file: File): Promise<ExtractedPdfContent> {
+  if (file.size > MAX_PDF_BYTES) {
+    throw new PdfExtractionError('PDF file exceeds the 12 MB limit.');
+  }
+
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+
+  if (!isPdfBytes(bytes)) {
     throw new PdfExtractionError('Invalid file format. Please upload a valid PDF document.');
   }
 
   try {
-    const result = await extractText(new Uint8Array(pdfBuffer), { mergePages: true });
+    // Pass a copy so PDF.js worker ownership does not detach our bytes buffer for base64 encoding
+    const result = await extractText(new Uint8Array(bytes), { mergePages: true });
     const rawText = typeof result.text === 'string' ? result.text : '';
     const text = cleanExtractedText(rawText);
     const totalPages = Number(result.totalPages) || 1;
+    const hasExtractableText = text.length >= 25;
+
     return {
       text,
       totalPages,
-      hasExtractableText: text.length >= 25,
+      hasExtractableText,
+      base64Data: hasExtractableText ? '' : uint8ArrayToBase64(bytes),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

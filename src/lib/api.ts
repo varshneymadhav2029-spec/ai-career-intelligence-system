@@ -2,14 +2,51 @@ import type {
   CareerRecommendationRecord,
   ChatMessageRecord,
   DashboardSummary,
+  InterviewTurnRecord,
   JobExplorationRecord,
   MockInterviewRecord,
   ResumeAnalysisRecord,
   SkillGapRecord,
   UserProfile,
 } from '../types/career.ts';
+import {
+  analyzeJobDescriptionMatchClient,
+  analyzeResumePdfClient,
+  analyzeSkillGapsClient,
+  evaluateInterviewAnswerClient,
+  exploreJobRoleClient,
+  generateCareerRecommendationsClient,
+  generateInterviewFinalReportClient,
+  generateInterviewQuestionsClient,
+  streamCareerChatResponseClient,
+} from './geminiClient.ts';
+import { extractAndCleanPdfFile } from './pdfClient.ts';
+import {
+  appendStoredChatMessage,
+  changeAccountPassword,
+  clearStoredChatMessages,
+  clearStoredSession,
+  computeDashboardSummary,
+  createStoredInterview,
+  getStoredInterview,
+  listStoredCareers,
+  listStoredChatMessages,
+  listStoredInterviews,
+  listStoredJobs,
+  listStoredResumes,
+  listStoredSkillGaps,
+  loginAccount,
+  registerAccount,
+  requireActiveAccount,
+  restoreActiveSession,
+  saveStoredCareer,
+  saveStoredJob,
+  saveStoredResume,
+  saveStoredSkillGap,
+  updateAccountProfile,
+  updateStoredInterview,
+} from './storage.ts';
 
-// Keep auth token strictly in memory (never localStorage or sessionStorage)
 let memoryToken: string | null = null;
 
 export function setAuthToken(token: string | null): void {
@@ -20,118 +57,143 @@ export function getAuthToken(): string | null {
   return memoryToken;
 }
 
-async function parseJsonSafe(res: Response): Promise<{ data: Record<string, unknown> | null; rawText: string }> {
-  const rawText = await res.text();
-  if (!rawText.trim()) {
-    return { data: null, rawText };
-  }
-  const contentType = res.headers.get('content-type') || '';
-  const looksJson =
-    contentType.includes('application/json') ||
-    rawText.trim().startsWith('{') ||
-    rawText.trim().startsWith('[');
-
-  if (!looksJson) {
-    return { data: null, rawText };
-  }
-
-  try {
-    const parsed = JSON.parse(rawText) as Record<string, unknown>;
-    return { data: parsed, rawText };
-  } catch {
-    return { data: null, rawText };
-  }
-}
-
-async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
-  if (memoryToken) {
-    headers.set('Authorization', `Bearer ${memoryToken}`);
-  }
-  if (typeof init.body === 'string' && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-
-  const res = await fetch(path, { ...init, headers });
-  const { data } = await parseJsonSafe(res);
-
-  if (!res.ok) {
-    const message =
-      (data && typeof data.error === 'string' && data.error) ||
-      `Request failed (${res.status}). Please try again.`;
-    throw new Error(message);
-  }
-
-  if (data === null) {
-    throw new Error('Server returned an empty or invalid JSON response. Please try again.');
-  }
-
-  return data as T;
+function getCurrentAccount() {
+  return requireActiveAccount(memoryToken);
 }
 
 export const authApi = {
-  register: (payload: { name: string; email: string; password: string }) =>
-    apiRequest<{ token: string; user: UserProfile }>('/api/auth/register', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  login: (payload: { email: string; password: string }) =>
-    apiRequest<{ token: string; user: UserProfile }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  logout: () => apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  me: () => apiRequest<{ user: UserProfile }>('/api/auth/me'),
+  register: async (payload: { name: string; email: string; password: string }) => {
+    const res = await registerAccount(payload);
+    memoryToken = res.token;
+    return res;
+  },
+  login: async (payload: { email: string; password: string }) => {
+    const res = await loginAccount(payload);
+    memoryToken = res.token;
+    return res;
+  },
+  restoreSession: () => {
+    const session = restoreActiveSession();
+    if (!session) {
+      memoryToken = null;
+      return null;
+    }
+    memoryToken = session.token;
+    return session;
+  },
+  logout: async () => {
+    memoryToken = null;
+    clearStoredSession();
+    return { ok: true };
+  },
+  me: async () => {
+    const account = getCurrentAccount();
+    return { user: account.user };
+  },
 };
 
 export const profileApi = {
-  update: (payload: Partial<UserProfile>) =>
-    apiRequest<{ user: UserProfile }>('/api/profile', {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
-  changePassword: (payload: { currentPassword: string; newPassword: string }) =>
-    apiRequest<{ ok: boolean; token: string }>('/api/settings/password', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  update: async (payload: Partial<UserProfile>) => {
+    const account = getCurrentAccount();
+    const user = updateAccountProfile(account.user.id, payload);
+    return { user };
+  },
+  changePassword: async (payload: { currentPassword: string; newPassword: string }) => {
+    const account = getCurrentAccount();
+    const res = await changeAccountPassword(
+      account.user.id,
+      payload.currentPassword,
+      payload.newPassword,
+    );
+    memoryToken = res.token;
+    return { ok: true, token: res.token };
+  },
 };
 
 export const dashboardApi = {
-  getSummary: () => apiRequest<{ summary: DashboardSummary }>('/api/dashboard'),
+  getSummary: async (): Promise<{ summary: DashboardSummary }> => {
+    const account = getCurrentAccount();
+    return { summary: computeDashboardSummary(account.user) };
+  },
 };
 
 export const resumeApi = {
-  getHistory: () => apiRequest<{ history: ResumeAnalysisRecord[] }>('/api/resume/history'),
+  getHistory: async (): Promise<{ history: ResumeAnalysisRecord[] }> => {
+    const account = getCurrentAccount();
+    return { history: listStoredResumes(account.user.id) };
+  },
   analyzePdf: async (file: File) => {
-    const form = new FormData();
-    form.append('resume', file);
-    const headers = new Headers();
-    if (memoryToken) {
-      headers.set('Authorization', `Bearer ${memoryToken}`);
-    }
-    const res = await fetch('/api/resume/analyze', {
-      method: 'POST',
-      headers,
-      body: form,
+    const account = getCurrentAccount();
+    const user = account.user;
+    const safeFileName = (file.name || 'resume.pdf').split(/[\\/]/).pop()?.slice(0, 120) || 'resume.pdf';
+
+    const extracted = await extractAndCleanPdfFile(file);
+    const analysis = await analyzeResumePdfClient({
+      fileName: safeFileName,
+      extractedText: extracted.text,
+      totalPages: extracted.totalPages,
+      hasExtractableText: extracted.hasExtractableText,
+      base64Data: extracted.base64Data,
     });
-    const { data } = await parseJsonSafe(res);
-    if (!res.ok) {
-      const message =
-        (data && typeof data.error === 'string' && data.error) ||
-        `Resume analysis failed (HTTP ${res.status}). Please try again.`;
-      throw new Error(message);
-    }
-    if (!data || typeof data !== 'object' || !('record' in data)) {
-      throw new Error('Server returned an unexpected response while analyzing the resume.');
-    }
-    return data as unknown as { record: ResumeAnalysisRecord; user: UserProfile };
+
+    const record = saveStoredResume(user.id, safeFileName, analysis);
+
+    const extractedName = analysis.personalInfo?.name?.trim();
+    const isUsableName =
+      Boolean(extractedName) &&
+      extractedName.toLowerCase() !== 'not found' &&
+      extractedName.toLowerCase() !== 'unknown';
+
+    const extractedEdu = analysis.education?.[0];
+    const mergedSkills = Array.from(
+      new Set(
+        [
+          ...(analysis.skills ?? []),
+          ...(analysis.programmingLanguages ?? []),
+          ...(analysis.softSkills ?? []),
+          ...user.skills,
+        ]
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 60);
+
+    const mergedInterests = Array.from(
+      new Set(
+        [...(analysis.inferredInterests ?? []), ...user.interests]
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 40);
+
+    const updatedUser = updateAccountProfile(user.id, {
+      name: isUsableName ? extractedName : user.name,
+      educationStream: analysis.inferredStream?.trim() || user.educationStream,
+      degree: extractedEdu?.degree?.trim() || user.degree,
+      graduationYear: extractedEdu?.year?.trim() || user.graduationYear,
+      currentRole: analysis.inferredCurrentRole?.trim() || user.currentRole,
+      experienceYears:
+        typeof analysis.inferredExperienceYears === 'number' &&
+        Number.isFinite(analysis.inferredExperienceYears)
+          ? analysis.inferredExperienceYears
+          : user.experienceYears,
+      skills: mergedSkills,
+      interests: mergedInterests,
+      managementAbilities:
+        analysis.inferredManagementAbilities?.trim() || user.managementAbilities,
+      targetRole: user.targetRole || analysis.inferredTargetRole?.trim() || '',
+    });
+
+    return { record, user: updatedUser };
   },
 };
 
 export const careerApi = {
-  getHistory: () => apiRequest<{ history: CareerRecommendationRecord[] }>('/api/careers/history'),
-  recommend: (payload: {
+  getHistory: async (): Promise<{ history: CareerRecommendationRecord[] }> => {
+    const account = getCurrentAccount();
+    return { history: listStoredCareers(account.user.id) };
+  },
+  recommend: async (payload: {
     educationStream: string;
     degree: string;
     skills: string[];
@@ -139,58 +201,220 @@ export const careerApi = {
     interests: string[];
     managementAbilities: string;
     careerGoals: string;
-  }) =>
-    apiRequest<{ record: CareerRecommendationRecord }>('/api/careers/recommend', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }): Promise<{ record: CareerRecommendationRecord }> => {
+    const account = getCurrentAccount();
+    const user = account.user;
+
+    const input = {
+      educationStream: (payload.educationStream || user.educationStream || 'General / Multidisciplinary').trim(),
+      degree: (payload.degree || user.degree || 'Not specified').trim(),
+      skills: payload.skills.length > 0 ? payload.skills : user.skills,
+      experience: (payload.experience || `${user.experienceYears} years (${user.currentRole || 'Candidate'})`).trim(),
+      interests: payload.interests.length > 0 ? payload.interests : user.interests,
+      managementAbilities: (payload.managementAbilities || user.managementAbilities || 'Emerging').trim(),
+      careerGoals: (payload.careerGoals || user.careerGoals || 'Build a sustainable, high-growth career').trim(),
+    };
+
+    const data = await generateCareerRecommendationsClient(input);
+    const record = saveStoredCareer(user.id, input.educationStream, data);
+    return { record };
+  },
 };
 
 export const skillGapApi = {
-  getHistory: () => apiRequest<{ history: SkillGapRecord[] }>('/api/skills/history'),
-  analyze: (payload: { targetRole: string; currentSkills: string[]; educationStream: string }) =>
-    apiRequest<{ record: SkillGapRecord }>('/api/skills/analyze', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  getHistory: async (): Promise<{ history: SkillGapRecord[] }> => {
+    const account = getCurrentAccount();
+    return { history: listStoredSkillGaps(account.user.id) };
+  },
+  analyze: async (payload: {
+    targetRole: string;
+    currentSkills: string[];
+    educationStream: string;
+  }): Promise<{ record: SkillGapRecord }> => {
+    const account = getCurrentAccount();
+    const user = account.user;
+    const targetRole = payload.targetRole.trim();
+    if (!targetRole) {
+      throw new Error('Please specify a target role for skill gap comparison.');
+    }
+
+    const currentSkills = payload.currentSkills.length > 0 ? payload.currentSkills : user.skills;
+    const educationStream = (payload.educationStream || user.educationStream || 'General').trim();
+
+    const data = await analyzeSkillGapsClient({
+      targetRole,
+      currentSkills,
+      educationStream,
+      experienceYears: user.experienceYears,
+      careerGoals: user.careerGoals,
+    });
+
+    const record = saveStoredSkillGap(user.id, targetRole, data);
+    return { record };
+  },
 };
 
 export const jobApi = {
-  getHistory: () => apiRequest<{ history: JobExplorationRecord[] }>('/api/jobs/history'),
-  exploreRole: (roleTitle: string) =>
-    apiRequest<{ record: JobExplorationRecord }>('/api/jobs/explore', {
-      method: 'POST',
-      body: JSON.stringify({ roleTitle }),
-    }),
-  matchDescription: (payload: { roleTitle: string; jobDescription: string }) =>
-    apiRequest<{ record: JobExplorationRecord }>('/api/jobs/match', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  getHistory: async (): Promise<{ history: JobExplorationRecord[] }> => {
+    const account = getCurrentAccount();
+    return { history: listStoredJobs(account.user.id) };
+  },
+  exploreRole: async (roleTitle: string): Promise<{ record: JobExplorationRecord }> => {
+    const account = getCurrentAccount();
+    const trimmed = roleTitle.trim();
+    if (!trimmed) {
+      throw new Error('Please enter a job role title to explore.');
+    }
+
+    const guide = await exploreJobRoleClient(trimmed, account.user);
+    const record = saveStoredJob(
+      account.user.id,
+      'role_guide',
+      guide.roleTitle || trimmed,
+      '',
+      null,
+      guide,
+    );
+    return { record };
+  },
+  matchDescription: async (payload: {
+    roleTitle: string;
+    jobDescription: string;
+  }): Promise<{ record: JobExplorationRecord }> => {
+    const account = getCurrentAccount();
+    const trimmedJd = payload.jobDescription.trim();
+    if (trimmedJd.length < 30) {
+      throw new Error('Please paste a full job description (at least 30 characters).');
+    }
+
+    const match = await analyzeJobDescriptionMatchClient(
+      payload.roleTitle.trim(),
+      trimmedJd,
+      account.user,
+    );
+    const record = saveStoredJob(
+      account.user.id,
+      'jd_match',
+      match.roleTitle || payload.roleTitle.trim() || 'Analyzed Role',
+      trimmedJd,
+      match.compatibilityScore,
+      match,
+    );
+    return { record };
+  },
 };
 
 export const interviewApi = {
-  getHistory: () => apiRequest<{ history: MockInterviewRecord[] }>('/api/interview/history'),
-  start: (payload: {
+  getHistory: async (): Promise<{ history: MockInterviewRecord[] }> => {
+    const account = getCurrentAccount();
+    return { history: listStoredInterviews(account.user.id) };
+  },
+  start: async (payload: {
     jobRole: string;
     experienceLevel: string;
     focusArea: string;
     questionCount: number;
-  }) =>
-    apiRequest<{ interview: MockInterviewRecord }>('/api/interview/start', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  submitAnswer: (interviewId: string, answer: string) =>
-    apiRequest<{ interview: MockInterviewRecord }>(`/api/interview/${interviewId}/answer`, {
-      method: 'POST',
-      body: JSON.stringify({ answer }),
-    }),
+  }): Promise<{ interview: MockInterviewRecord }> => {
+    const account = getCurrentAccount();
+    const jobRole = payload.jobRole.trim();
+    if (!jobRole) {
+      throw new Error('Please enter a target job role to begin the mock interview.');
+    }
+
+    const experienceLevel = (payload.experienceLevel || 'Entry-Level / Graduate').trim();
+    const focusArea = (payload.focusArea || 'Balanced (Technical + Behavioral)').trim();
+    const questionCount = Math.max(3, Math.min(8, Math.round(payload.questionCount || 5)));
+
+    const questions = await generateInterviewQuestionsClient({
+      jobRole,
+      experienceLevel,
+      focusArea,
+      questionCount,
+      profile: account.user,
+    });
+
+    const interview = createStoredInterview({
+      userId: account.user.id,
+      jobRole,
+      experienceLevel,
+      focusArea,
+      questions,
+    });
+    return { interview };
+  },
+  submitAnswer: async (
+    interviewId: string,
+    answer: string,
+  ): Promise<{ interview: MockInterviewRecord }> => {
+    const account = getCurrentAccount();
+    const trimmedAnswer = answer.trim();
+    if (trimmedAnswer.length < 5) {
+      throw new Error('Please write a response before submitting.');
+    }
+
+    const interview = getStoredInterview(account.user.id, interviewId);
+    if (!interview) {
+      throw new Error('Mock interview session not found.');
+    }
+    if (interview.status === 'completed') {
+      throw new Error('This mock interview has already been completed.');
+    }
+
+    const nextIndex = interview.turns.length;
+    const question = interview.questions[nextIndex];
+    if (!question) {
+      throw new Error('No pending questions remain in this interview.');
+    }
+
+    const evaluation = await evaluateInterviewAnswerClient({
+      jobRole: interview.jobRole,
+      experienceLevel: interview.experienceLevel,
+      question,
+      answer: trimmedAnswer,
+    });
+
+    const newTurn: InterviewTurnRecord = {
+      questionIndex: question.index,
+      question: question.question,
+      category: question.category,
+      answer: trimmedAnswer,
+      score: evaluation.score,
+      strengths: evaluation.strengths,
+      constructiveFeedback: evaluation.constructiveFeedback,
+      sampleStrongAnswer: evaluation.sampleStrongAnswer,
+    };
+
+    const updatedTurns = [...interview.turns, newTurn];
+    let finalReport = null;
+    if (updatedTurns.length >= interview.questions.length) {
+      finalReport = await generateInterviewFinalReportClient({
+        jobRole: interview.jobRole,
+        experienceLevel: interview.experienceLevel,
+        focusArea: interview.focusArea,
+        turns: updatedTurns,
+      });
+    }
+
+    const updated = updateStoredInterview(
+      account.user.id,
+      interview.id,
+      updatedTurns,
+      finalReport,
+    );
+    return { interview: updated };
+  },
 };
 
 export const chatApi = {
-  getHistory: () => apiRequest<{ messages: ChatMessageRecord[] }>('/api/chat/history'),
-  clearHistory: () => apiRequest<{ ok: boolean }>('/api/chat/history', { method: 'DELETE' }),
+  getHistory: async (): Promise<{ messages: ChatMessageRecord[] }> => {
+    const account = getCurrentAccount();
+    return { messages: listStoredChatMessages(account.user.id) };
+  },
+  clearHistory: async (): Promise<{ ok: boolean }> => {
+    const account = getCurrentAccount();
+    clearStoredChatMessages(account.user.id);
+    return { ok: true };
+  },
   streamMessage: async (
     message: string,
     handlers: {
@@ -199,64 +423,33 @@ export const chatApi = {
       onError: (errMsg: string) => void;
     },
   ) => {
-    const headers = new Headers({ 'Content-Type': 'application/json' });
-    if (memoryToken) {
-      headers.set('Authorization', `Bearer ${memoryToken}`);
+    const account = getCurrentAccount();
+    const userMessageText = message.trim();
+    if (!userMessageText) {
+      throw new Error('Please enter a message.');
     }
 
-    const res = await fetch('/api/chat/message', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ message }),
-    });
+    const priorHistory = listStoredChatMessages(account.user.id);
+    const latestResume = listStoredResumes(account.user.id)[0];
 
-    if (!res.ok || !res.body) {
-      const errData = await res.json().catch(() => null);
-      throw new Error(errData?.error || 'Failed to send message.');
-    }
+    try {
+      const reply = await streamCareerChatResponseClient({
+        profile: account.user,
+        latestResumeSummary: latestResume?.analysis?.executiveSummary,
+        history: priorHistory,
+        userMessage: userMessageText,
+        onDelta: handlers.onDelta,
+      });
 
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const parts = buffer.split('\n\n');
-      buffer = parts.pop() || '';
-
-      for (const chunk of parts) {
-        const line = chunk.trim();
-        if (!line.startsWith('data:')) continue;
-        const jsonText = line.slice(5).trim();
-        if (!jsonText) continue;
-
-        try {
-          const event = JSON.parse(jsonText) as
-            | { type: 'delta'; delta: string }
-            | {
-                type: 'done';
-                userMessage: ChatMessageRecord;
-                assistantMessage: ChatMessageRecord;
-              }
-            | { type: 'error'; error: string };
-
-          if (event.type === 'delta') {
-            handlers.onDelta(event.delta);
-          } else if (event.type === 'done') {
-            handlers.onDone({
-              userMessage: event.userMessage,
-              assistantMessage: event.assistantMessage,
-            });
-          } else if (event.type === 'error') {
-            handlers.onError(event.error);
-          }
-        } catch {
-          // ignore partial parse
-        }
-      }
+      const finalReply =
+        reply || 'I could not generate a response just now. Please ask your question again.';
+      const userMessage = appendStoredChatMessage(account.user.id, 'user', userMessageText);
+      const assistantMessage = appendStoredChatMessage(account.user.id, 'assistant', finalReply);
+      handlers.onDone({ userMessage, assistantMessage });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reach AI Career Assistant.';
+      handlers.onError(msg);
+      throw err;
     }
   },
 };

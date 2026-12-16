@@ -12,37 +12,46 @@ import type {
   UserProfile,
 } from '../types/career.ts';
 
+declare const process: { env?: { GEMINI_API_KEY?: string } } | undefined;
+
 const MODEL = 'gemini-4-hydrogen';
 const MODEL_FALLBACK = 'gemini-3.5-flash-lite';
 
 const STRICT_JSON_DIRECTIVE =
   'CRITICAL OUTPUT FORMAT: Return ONLY strictly valid RFC 8259 JSON matching the requested schema. Do NOT wrap the output in Markdown code fences (no ```json or ```), do NOT add any prose or explanation before or after the JSON object, and properly escape all quotation marks (\\"), backslashes (\\\\), and newlines (\\n) inside JSON string values.';
 
-function getClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+export class GeminiConfigError extends Error {}
+export class GeminiResponseError extends Error {}
+
+function resolveGeminiApiKey(): string {
+  const fromProcess =
+    typeof process !== 'undefined' && process?.env?.GEMINI_API_KEY
+      ? process.env.GEMINI_API_KEY
+      : '';
+  const fromVite = import.meta.env.VITE_GEMINI_API_KEY || '';
+  const apiKey = (fromProcess || fromVite).trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new GeminiConfigError(
       'GEMINI_API_KEY is not configured. Please add your Gemini API key in Settings > Secrets.',
     );
   }
+  return apiKey;
+}
+
+function getClient(): GoogleGenAI {
+  const apiKey = resolveGeminiApiKey();
   return new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
 
-export class GeminiConfigError extends Error {
-  statusCode = 503;
-}
-
-export class GeminiResponseError extends Error {
-  statusCode = 502;
-}
-
-function extractInteractionText(interaction: {
+type InteractionResult = {
   output_text?: string;
   steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
-}): string {
+};
+
+function extractInteractionText(interaction: InteractionResult): string {
   if (typeof interaction.output_text === 'string' && interaction.output_text.trim().length > 0) {
     return interaction.output_text;
   }
@@ -135,7 +144,6 @@ function repairJsonString(jsonCandidate: string): string {
 
     if (inString) {
       if (escaped) {
-        // Valid single-char JSON escapes: " \ / b f n r t u
         if ('"\\/bfnrt'.includes(ch)) {
           out += ch;
         } else if (ch === 'u') {
@@ -146,7 +154,6 @@ function repairJsonString(jsonCandidate: string): string {
             out += '\\u';
           }
         } else {
-          // Escape invalid backslash sequences such as \d or C:\path
           out += '\\' + ch;
         }
         escaped = false;
@@ -183,14 +190,12 @@ function repairJsonString(jsonCandidate: string): string {
       continue;
     }
 
-    // Outside strings
     if (ch === '"') {
       inString = true;
       out += ch;
       continue;
     }
 
-    // Remove trailing commas before closing } or ]
     if (ch === ',') {
       let j = i + 1;
       while (j < jsonCandidate.length && /\s/.test(jsonCandidate[j])) {
@@ -233,23 +238,62 @@ export function validateAndParseJson(rawText: string, label: string): unknown {
       );
     }
     return parsed;
-  } catch (err) {
-    console.error(`JSON parse failure for ${label}:`, {
-      error: err instanceof Error ? err.message : String(err),
-      preview: repaired.slice(0, 400),
-    });
+  } catch {
     throw new GeminiResponseError(
       `The AI returned malformed JSON while generating ${label}. Please try again.`,
     );
   }
 }
 
+async function createInteractionWithFallback(
+  ai: GoogleGenAI,
+  params: {
+    store: boolean;
+    system_instruction: string;
+    input: unknown;
+    response_format: {
+      type: 'text';
+      mime_type: 'application/json';
+      schema: Record<string, unknown>;
+    };
+  },
+): Promise<InteractionResult> {
+  const tryModel = async (model: string, useLowThinking: boolean): Promise<InteractionResult> => {
+    const req: Record<string, unknown> = {
+      model,
+      store: params.store,
+      stream: false,
+      system_instruction: params.system_instruction,
+      input: params.input,
+      response_format: params.response_format,
+    };
+    if (useLowThinking) {
+      req.generation_config = { thinking_level: 'low' };
+    }
+    return (await ai.interactions.create(
+      req as Parameters<typeof ai.interactions.create>[0],
+    )) as unknown as InteractionResult;
+  };
+
+  try {
+    return await tryModel(MODEL, true);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isQuotaOrUnavailable =
+      msg.includes('429') ||
+      msg.includes('RESOURCE_EXHAUSTED') ||
+      msg.includes('503') ||
+      msg.includes('UNAVAILABLE');
+    if (!isQuotaOrUnavailable) {
+      throw err;
+    }
+    return await tryModel(MODEL_FALLBACK, false);
+  }
+}
+
 async function parseOrRepairInteractionJson<T>(
   ai: GoogleGenAI,
-  interaction: {
-    output_text?: string;
-    steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
-  },
+  interaction: InteractionResult,
   schema: Record<string, unknown>,
   normalizer: (raw: Record<string, unknown>) => T,
   label: string,
@@ -265,7 +309,6 @@ async function parseOrRepairInteractionJson<T>(
     const parsed = validateAndParseJson(rawText, label);
     return normalizer(parsed as Record<string, unknown>);
   } catch (firstErr) {
-    // Attempt a single AI JSON-repair pass on malformed output before failing
     try {
       const repair = await createInteractionWithFallback(ai, {
         store: false,
@@ -288,6 +331,22 @@ async function parseOrRepairInteractionJson<T>(
           );
     }
   }
+}
+
+export function normalizeGeminiError(error: unknown): Error {
+  if (error instanceof GeminiConfigError || error instanceof GeminiResponseError) {
+    return error;
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  if (msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
+    return new Error(
+      'Gemini API key was rejected (403/400). Please check GEMINI_API_KEY in Settings > Secrets.',
+    );
+  }
+  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+    return new Error('Gemini API rate limit reached. Please wait a moment and try again.');
+  }
+  return new Error(msg || 'AI service encountered an unexpected error. Please try again.');
 }
 
 function asString(val: unknown, fallback = ''): string {
@@ -447,30 +506,6 @@ function formatProfileContext(profile: UserProfile): string {
   );
 }
 
-export function normalizeGeminiError(error: unknown): { status: number; message: string } {
-  if (error instanceof GeminiConfigError || error instanceof GeminiResponseError) {
-    return { status: error.statusCode, message: error.message };
-  }
-  const msg = error instanceof Error ? error.message : String(error);
-  if (msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
-    return {
-      status: 403,
-      message:
-        'Gemini API key was rejected (403/400). Please check GEMINI_API_KEY in Settings > Secrets.',
-    };
-  }
-  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-    return {
-      status: 429,
-      message: 'Gemini API rate limit reached. Please wait a moment and try again.',
-    };
-  }
-  return {
-    status: 502,
-    message: msg || 'AI service encountered an unexpected error. Please try again.',
-  };
-}
-
 const RESUME_SCHEMA: Record<string, unknown> = {
   type: 'object',
   properties: {
@@ -610,69 +645,18 @@ const RESUME_SCHEMA: Record<string, unknown> = {
   ],
 };
 
-type InteractionResult = {
-  output_text?: string;
-  steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
-};
-
-async function createInteractionWithFallback(
-  ai: GoogleGenAI,
-  params: {
-    store: boolean;
-    system_instruction: string;
-    input: unknown;
-    response_format: {
-      type: 'text';
-      mime_type: 'application/json';
-      schema: Record<string, unknown>;
-    };
-  },
-): Promise<InteractionResult> {
-  const tryModel = async (model: string, useLowThinking: boolean): Promise<InteractionResult> => {
-    const req: Record<string, unknown> = {
-      model,
-      store: params.store,
-      stream: false,
-      system_instruction: params.system_instruction,
-      input: params.input,
-      response_format: params.response_format,
-    };
-    if (useLowThinking) {
-      req.generation_config = { thinking_level: 'low' };
-    }
-    return (await ai.interactions.create(
-      req as Parameters<typeof ai.interactions.create>[0],
-    )) as unknown as InteractionResult;
-  };
-
-  try {
-    return await tryModel(MODEL, true);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const isQuotaOrUnavailable =
-      msg.includes('429') ||
-      msg.includes('RESOURCE_EXHAUSTED') ||
-      msg.includes('503') ||
-      msg.includes('UNAVAILABLE');
-    if (!isQuotaOrUnavailable) {
-      throw err;
-    }
-    // Fall back to flash-lite if primary model hits free-tier rate/daily limit
-    return await tryModel(MODEL_FALLBACK, false);
-  }
-}
-
-// 1. AI Resume Analyser (Extracted Text + PDF Multimodal Fallback)
-export async function analyzeResumePdf(params: {
-  pdfBuffer: Buffer;
+// 1. AI Resume Analyser
+export async function analyzeResumePdfClient(params: {
   fileName: string;
   extractedText: string;
   totalPages: number;
   hasExtractableText: boolean;
+  base64Data: string;
 }): Promise<ResumeAnalysisData> {
-  const ai = getClient();
+  try {
+    const ai = getClient();
 
-  const promptText = `Analyze this PDF resume (${params.fileName}, ${params.totalPages} page(s)).
+    const promptText = `Analyze this PDF resume (${params.fileName}, ${params.totalPages} page(s)).
 ${
   params.hasExtractableText
     ? `Below is the pre-extracted, sanitized text from the PDF:\n--- BEGIN EXTRACTED RESUME TEXT ---\n${params.extractedText}\n--- END EXTRACTED RESUME TEXT ---\n`
@@ -680,44 +664,44 @@ ${
 }
 Extract personal info, education, technical/domain skills, programming languages, projects, internships/work experience, certifications, and soft skills. Also infer the candidate's educational stream (pick the closest match from: "Computer Science & IT", "Engineering & Technology", "Commerce, Finance & Accounting", "Management & Business (BBA/MBA)", "Arts, Humanities & Social Sciences", "Medical, Healthcare & Life Sciences", "Law, Policy & Governance", "Design, Media & Communication", "Pure Sciences & Mathematics", "Vocational & Applied Trades", "Other / Multidisciplinary"), current role/status, total years of experience (integer), career interests evidenced by their projects/experience, management/leadership abilities, and best-fit target role. Identify missing information and poorly explained sections, score the resume out of 100 across formatting, clarity, impact, technicalDepth, and completeness, and give prioritized improvement suggestions.`;
 
-  const inputPayload = params.hasExtractableText
-    ? promptText
-    : [
-        {
-          type: 'document' as const,
-          mime_type: 'application/pdf',
-          data: params.pdfBuffer.toString('base64'),
-        },
-        {
-          type: 'text' as const,
-          text: promptText,
-        },
-      ];
+    const inputPayload = params.hasExtractableText
+      ? promptText
+      : [
+          {
+            type: 'document' as const,
+            mime_type: 'application/pdf',
+            data: params.base64Data,
+          },
+          {
+            type: 'text' as const,
+            text: promptText,
+          },
+        ];
 
-  const interaction = await createInteractionWithFallback(ai, {
-    store: false,
-    system_instruction: `You are an executive talent recruiter, ATS specialist, and career coach. Analyze the resume thoroughly and accurately without inventing false credentials. ${STRICT_JSON_DIRECTIVE}`,
-    input: inputPayload,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: RESUME_SCHEMA,
-    },
-  });
+    const interaction = await createInteractionWithFallback(ai, {
+      store: false,
+      system_instruction: `You are an executive talent recruiter, ATS specialist, and career coach. Analyze the resume thoroughly and accurately without inventing false credentials. ${STRICT_JSON_DIRECTIVE}`,
+      input: inputPayload,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: RESUME_SCHEMA,
+      },
+    });
 
-  return parseOrRepairInteractionJson(
-    ai,
-    interaction as {
-      output_text?: string;
-      steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
-    },
-    RESUME_SCHEMA,
-    normalizeResumeAnalysis,
-    'resume analysis',
-  );
+    return await parseOrRepairInteractionJson(
+      ai,
+      interaction,
+      RESUME_SCHEMA,
+      normalizeResumeAnalysis,
+      'resume analysis',
+    );
+  } catch (err) {
+    throw normalizeGeminiError(err);
+  }
 }
 
-// 2. AI Career Recommendation (All Educational Streams)
+// 2. AI Career Recommendation
 const CAREER_SCHEMA: Record<string, unknown> = {
   type: 'object',
   properties: {
@@ -766,7 +750,7 @@ const CAREER_SCHEMA: Record<string, unknown> = {
   required: ['streamInsights', 'recommendations'],
 };
 
-export async function generateCareerRecommendations(input: {
+export async function generateCareerRecommendationsClient(input: {
   educationStream: string;
   degree: string;
   skills: string[];
@@ -775,34 +759,37 @@ export async function generateCareerRecommendations(input: {
   managementAbilities: string;
   careerGoals: string;
 }): Promise<CareerRecommendationData> {
-  const ai = getClient();
+  try {
+    const ai = getClient();
+    const interaction = await createInteractionWithFallback(ai, {
+      store: false,
+      system_instruction: `You are a multidisciplinary career strategist supporting ALL educational streams (Engineering, Computer Science, Commerce/Finance, Arts & Humanities, Medical & Life Sciences, Law, Design & Media, Management, Pure Sciences, Vocational). Recommend realistic, high-growth career paths tailored specifically to the candidate profile. ${STRICT_JSON_DIRECTIVE}`,
+      input: `Recommend 4 to 5 well-matched career paths for this candidate:\n${JSON.stringify(input, null, 2)}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: CAREER_SCHEMA,
+      },
+    });
 
-  const interaction = await createInteractionWithFallback(ai, {
-    store: false,
-    system_instruction: `You are a multidisciplinary career strategist supporting ALL educational streams (Engineering, Computer Science, Commerce/Finance, Arts & Humanities, Medical & Life Sciences, Law, Design & Media, Management, Pure Sciences, Vocational). Recommend realistic, high-growth career paths tailored specifically to the candidate profile. ${STRICT_JSON_DIRECTIVE}`,
-    input: `Recommend 4 to 5 well-matched career paths for this candidate:\n${JSON.stringify(input, null, 2)}`,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: CAREER_SCHEMA,
-    },
-  });
-
-  return parseOrRepairInteractionJson<CareerRecommendationData>(
-    ai,
-    interaction,
-    CAREER_SCHEMA,
-    (raw) => ({
-      streamInsights: asString(raw.streamInsights),
-      recommendations: Array.isArray(raw.recommendations)
-        ? (raw.recommendations as CareerRecommendationData['recommendations'])
-        : [],
-    }),
-    'career recommendations',
-  );
+    return await parseOrRepairInteractionJson<CareerRecommendationData>(
+      ai,
+      interaction,
+      CAREER_SCHEMA,
+      (raw) => ({
+        streamInsights: asString(raw.streamInsights),
+        recommendations: Array.isArray(raw.recommendations)
+          ? (raw.recommendations as CareerRecommendationData['recommendations'])
+          : [],
+      }),
+      'career recommendations',
+    );
+  } catch (err) {
+    throw normalizeGeminiError(err);
+  }
 }
 
-// 3. Skill Gap Analyser (Optimistic & Encouraging)
+// 3. Skill Gap Analyser
 const SKILL_GAP_SCHEMA: Record<string, unknown> = {
   type: 'object',
   properties: {
@@ -879,46 +866,49 @@ const SKILL_GAP_SCHEMA: Record<string, unknown> = {
   ],
 };
 
-export async function analyzeSkillGaps(input: {
+export async function analyzeSkillGapsClient(input: {
   targetRole: string;
   currentSkills: string[];
   educationStream: string;
   experienceYears: number;
   careerGoals: string;
 }): Promise<SkillGapData> {
-  const ai = getClient();
+  try {
+    const ai = getClient();
+    const interaction = await createInteractionWithFallback(ai, {
+      store: false,
+      system_instruction: `You are an encouraging, optimistic career mentor and skills architect. Compare the user existing skills against real industry expectations for their target role. Celebrate their strengths genuinely, frame gaps constructively as growth opportunities, and build a realistic step-by-step learning roadmap. ${STRICT_JSON_DIRECTIVE}`,
+      input: `Evaluate skill readiness and gaps for:\n${JSON.stringify(input, null, 2)}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: SKILL_GAP_SCHEMA,
+      },
+    });
 
-  const interaction = await createInteractionWithFallback(ai, {
-    store: false,
-    system_instruction: `You are an encouraging, optimistic career mentor and skills architect. Compare the user existing skills against real industry expectations for their target role. Celebrate their strengths genuinely, frame gaps constructively as growth opportunities, and build a realistic step-by-step learning roadmap. ${STRICT_JSON_DIRECTIVE}`,
-    input: `Evaluate skill readiness and gaps for:\n${JSON.stringify(input, null, 2)}`,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: SKILL_GAP_SCHEMA,
-    },
-  });
-
-  return parseOrRepairInteractionJson<SkillGapData>(
-    ai,
-    interaction,
-    SKILL_GAP_SCHEMA,
-    (raw) => ({
-      readinessScore: asNumber(raw.readinessScore, 0, 100, 60),
-      encouragingSummary: asString(raw.encouragingSummary),
-      strengths: Array.isArray(raw.strengths) ? (raw.strengths as SkillGapData['strengths']) : [],
-      missingSkills: Array.isArray(raw.missingSkills)
-        ? (raw.missingSkills as SkillGapData['missingSkills'])
-        : [],
-      developmentAreas: Array.isArray(raw.developmentAreas)
-        ? (raw.developmentAreas as SkillGapData['developmentAreas'])
-        : [],
-      learningRoadmap: Array.isArray(raw.learningRoadmap)
-        ? (raw.learningRoadmap as SkillGapData['learningRoadmap'])
-        : [],
-    }),
-    'skill gap analysis',
-  );
+    return await parseOrRepairInteractionJson<SkillGapData>(
+      ai,
+      interaction,
+      SKILL_GAP_SCHEMA,
+      (raw) => ({
+        readinessScore: asNumber(raw.readinessScore, 0, 100, 60),
+        encouragingSummary: asString(raw.encouragingSummary),
+        strengths: Array.isArray(raw.strengths) ? (raw.strengths as SkillGapData['strengths']) : [],
+        missingSkills: Array.isArray(raw.missingSkills)
+          ? (raw.missingSkills as SkillGapData['missingSkills'])
+          : [],
+        developmentAreas: Array.isArray(raw.developmentAreas)
+          ? (raw.developmentAreas as SkillGapData['developmentAreas'])
+          : [],
+        learningRoadmap: Array.isArray(raw.learningRoadmap)
+          ? (raw.learningRoadmap as SkillGapData['learningRoadmap'])
+          : [],
+      }),
+      'skill gap analysis',
+    );
+  } catch (err) {
+    throw normalizeGeminiError(err);
+  }
 }
 
 // 4A. AI Job Explorer - Role Guide
@@ -958,41 +948,44 @@ const JOB_ROLE_GUIDE_SCHEMA: Record<string, unknown> = {
   ],
 };
 
-export async function exploreJobRole(
+export async function exploreJobRoleClient(
   roleTitle: string,
   profile: UserProfile,
 ): Promise<JobRoleGuideData> {
-  const ai = getClient();
+  try {
+    const ai = getClient();
+    const interaction = await createInteractionWithFallback(ai, {
+      store: false,
+      system_instruction: `You are an industry market analyst. Explain job roles clearly with accurate responsibilities, qualifications, skills, work environment, and multi-stage career progression. ${STRICT_JSON_DIRECTIVE}`,
+      input: `Provide a comprehensive breakdown of the role "${roleTitle}". Also consider the user's background when framing helpful context:\n${formatProfileContext(profile)}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: JOB_ROLE_GUIDE_SCHEMA,
+      },
+    });
 
-  const interaction = await createInteractionWithFallback(ai, {
-    store: false,
-    system_instruction: `You are an industry market analyst. Explain job roles clearly with accurate responsibilities, qualifications, skills, work environment, and multi-stage career progression. ${STRICT_JSON_DIRECTIVE}`,
-    input: `Provide a comprehensive breakdown of the role "${roleTitle}". Also consider the user's background when framing helpful context:\n${formatProfileContext(profile)}`,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: JOB_ROLE_GUIDE_SCHEMA,
-    },
-  });
-
-  return parseOrRepairInteractionJson<JobRoleGuideData>(
-    ai,
-    interaction,
-    JOB_ROLE_GUIDE_SCHEMA,
-    (raw) => ({
-      roleTitle: asString(raw.roleTitle, roleTitle),
-      industryOverview: asString(raw.industryOverview),
-      coreResponsibilities: asStringArray(raw.coreResponsibilities),
-      qualifications: asStringArray(raw.qualifications),
-      mustHaveSkills: asStringArray(raw.mustHaveSkills),
-      niceToHaveSkills: asStringArray(raw.niceToHaveSkills),
-      careerProgression: Array.isArray(raw.careerProgression)
-        ? (raw.careerProgression as JobRoleGuideData['careerProgression'])
-        : [],
-      workEnvironment: asString(raw.workEnvironment),
-    }),
-    'job role guide',
-  );
+    return await parseOrRepairInteractionJson<JobRoleGuideData>(
+      ai,
+      interaction,
+      JOB_ROLE_GUIDE_SCHEMA,
+      (raw) => ({
+        roleTitle: asString(raw.roleTitle, roleTitle),
+        industryOverview: asString(raw.industryOverview),
+        coreResponsibilities: asStringArray(raw.coreResponsibilities),
+        qualifications: asStringArray(raw.qualifications),
+        mustHaveSkills: asStringArray(raw.mustHaveSkills),
+        niceToHaveSkills: asStringArray(raw.niceToHaveSkills),
+        careerProgression: Array.isArray(raw.careerProgression)
+          ? (raw.careerProgression as JobRoleGuideData['careerProgression'])
+          : [],
+        workEnvironment: asString(raw.workEnvironment),
+      }),
+      'job role guide',
+    );
+  } catch (err) {
+    throw normalizeGeminiError(err);
+  }
 }
 
 // 4B. AI Job Explorer - JD Compatibility Analysis
@@ -1020,40 +1013,43 @@ const JOB_MATCH_SCHEMA: Record<string, unknown> = {
   ],
 };
 
-export async function analyzeJobDescriptionMatch(
+export async function analyzeJobDescriptionMatchClient(
   roleTitle: string,
   jobDescription: string,
   profile: UserProfile,
 ): Promise<JobMatchData> {
-  const ai = getClient();
+  try {
+    const ai = getClient();
+    const interaction = await createInteractionWithFallback(ai, {
+      store: false,
+      system_instruction: `You are a candid, supportive career alignment advisor. Evaluate how well a job description matches a candidate profile, interests, skills, and management abilities. ${STRICT_JSON_DIRECTIVE}`,
+      input: `Candidate Profile:\n${formatProfileContext(profile)}\n\nTarget Role Title: ${roleTitle || 'Infer from JD'}\n\nJob Description:\n${jobDescription}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: JOB_MATCH_SCHEMA,
+      },
+    });
 
-  const interaction = await createInteractionWithFallback(ai, {
-    store: false,
-    system_instruction: `You are a candid, supportive career alignment advisor. Evaluate how well a job description matches a candidate profile, interests, skills, and management abilities. ${STRICT_JSON_DIRECTIVE}`,
-    input: `Candidate Profile:\n${formatProfileContext(profile)}\n\nTarget Role Title: ${roleTitle || 'Infer from JD'}\n\nJob Description:\n${jobDescription}`,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: JOB_MATCH_SCHEMA,
-    },
-  });
-
-  return parseOrRepairInteractionJson<JobMatchData>(
-    ai,
-    interaction,
-    JOB_MATCH_SCHEMA,
-    (raw) => ({
-      roleTitle: asString(raw.roleTitle, roleTitle || 'Target Role'),
-      compatibilityScore: asNumber(raw.compatibilityScore, 0, 100, 65),
-      applicationVerdict: asString(raw.applicationVerdict),
-      interestAlignment: asString(raw.interestAlignment),
-      matchingStrengths: asStringArray(raw.matchingStrengths),
-      gapsToAddress: asStringArray(raw.gapsToAddress),
-      tailoredPitch: asString(raw.tailoredPitch),
-      interviewPrepFocus: asStringArray(raw.interviewPrepFocus),
-    }),
-    'job compatibility analysis',
-  );
+    return await parseOrRepairInteractionJson<JobMatchData>(
+      ai,
+      interaction,
+      JOB_MATCH_SCHEMA,
+      (raw) => ({
+        roleTitle: asString(raw.roleTitle, roleTitle || 'Target Role'),
+        compatibilityScore: asNumber(raw.compatibilityScore, 0, 100, 65),
+        applicationVerdict: asString(raw.applicationVerdict),
+        interestAlignment: asString(raw.interestAlignment),
+        matchingStrengths: asStringArray(raw.matchingStrengths),
+        gapsToAddress: asStringArray(raw.gapsToAddress),
+        tailoredPitch: asString(raw.tailoredPitch),
+        interviewPrepFocus: asStringArray(raw.interviewPrepFocus),
+      }),
+      'job compatibility analysis',
+    );
+  } catch (err) {
+    throw normalizeGeminiError(err);
+  }
 }
 
 // 5A. AI Mock Interview - Generate Question Plan
@@ -1077,42 +1073,45 @@ const INTERVIEW_QUESTIONS_SCHEMA: Record<string, unknown> = {
   required: ['questions'],
 };
 
-export async function generateInterviewQuestions(params: {
+export async function generateInterviewQuestionsClient(params: {
   jobRole: string;
   experienceLevel: string;
   focusArea: string;
   questionCount: number;
   profile: UserProfile;
 }): Promise<InterviewQuestionPlan[]> {
-  const ai = getClient();
+  try {
+    const ai = getClient();
+    const interaction = await createInteractionWithFallback(ai, {
+      store: false,
+      system_instruction: `You are a structured hiring panelist. Create realistic, progressive interview questions tailored to the job role, candidate experience level, and focus area. ${STRICT_JSON_DIRECTIVE}`,
+      input: `Generate exactly ${params.questionCount} interview questions for:\nRole: ${params.jobRole}\nExperience Level: ${params.experienceLevel}\nFocus Area: ${params.focusArea}\nCandidate Profile:\n${formatProfileContext(params.profile)}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: INTERVIEW_QUESTIONS_SCHEMA,
+      },
+    });
 
-  const interaction = await createInteractionWithFallback(ai, {
-    store: false,
-    system_instruction: `You are a structured hiring panelist. Create realistic, progressive interview questions tailored to the job role, candidate experience level, and focus area. ${STRICT_JSON_DIRECTIVE}`,
-    input: `Generate exactly ${params.questionCount} interview questions for:\nRole: ${params.jobRole}\nExperience Level: ${params.experienceLevel}\nFocus Area: ${params.focusArea}\nCandidate Profile:\n${formatProfileContext(params.profile)}`,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: INTERVIEW_QUESTIONS_SCHEMA,
-    },
-  });
+    const parsed = await parseOrRepairInteractionJson<{ questions: InterviewQuestionPlan[] }>(
+      ai,
+      interaction,
+      INTERVIEW_QUESTIONS_SCHEMA,
+      (raw) => ({
+        questions: Array.isArray(raw.questions)
+          ? (raw.questions as InterviewQuestionPlan[]).map((q, idx) => ({
+              ...q,
+              index: idx + 1,
+            }))
+          : [],
+      }),
+      'mock interview questions',
+    );
 
-  const parsed = await parseOrRepairInteractionJson<{ questions: InterviewQuestionPlan[] }>(
-    ai,
-    interaction,
-    INTERVIEW_QUESTIONS_SCHEMA,
-    (raw) => ({
-      questions: Array.isArray(raw.questions)
-        ? (raw.questions as InterviewQuestionPlan[]).map((q, idx) => ({
-            ...q,
-            index: idx + 1,
-          }))
-        : [],
-    }),
-    'mock interview questions',
-  );
-
-  return parsed.questions;
+    return parsed.questions;
+  } catch (err) {
+    throw normalizeGeminiError(err);
+  }
 }
 
 // 5B. AI Mock Interview - Evaluate Single Answer
@@ -1127,7 +1126,7 @@ const INTERVIEW_EVAL_SCHEMA: Record<string, unknown> = {
   required: ['score', 'strengths', 'constructiveFeedback', 'sampleStrongAnswer'],
 };
 
-export async function evaluateInterviewAnswer(params: {
+export async function evaluateInterviewAnswerClient(params: {
   jobRole: string;
   experienceLevel: string;
   question: InterviewQuestionPlan;
@@ -1138,31 +1137,34 @@ export async function evaluateInterviewAnswer(params: {
   constructiveFeedback: string;
   sampleStrongAnswer: string;
 }> {
-  const ai = getClient();
+  try {
+    const ai = getClient();
+    const interaction = await createInteractionWithFallback(ai, {
+      store: false,
+      system_instruction: `You are a fair, constructive interviewer evaluating a candidate response to a single interview question. Grade accurately out of 100, note what worked well, give actionable feedback, and provide a concise model answer. ${STRICT_JSON_DIRECTIVE}`,
+      input: `Role: ${params.jobRole} (${params.experienceLevel})\nCategory: ${params.question.category}\nQuestion: ${params.question.question}\nRubric: ${params.question.whatGoodLooksLike}\n\nCandidate Answer:\n${params.answer}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: INTERVIEW_EVAL_SCHEMA,
+      },
+    });
 
-  const interaction = await createInteractionWithFallback(ai, {
-    store: false,
-    system_instruction: `You are a fair, constructive interviewer evaluating a candidate response to a single interview question. Grade accurately out of 100, note what worked well, give actionable feedback, and provide a concise model answer. ${STRICT_JSON_DIRECTIVE}`,
-    input: `Role: ${params.jobRole} (${params.experienceLevel})\nCategory: ${params.question.category}\nQuestion: ${params.question.question}\nRubric: ${params.question.whatGoodLooksLike}\n\nCandidate Answer:\n${params.answer}`,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: INTERVIEW_EVAL_SCHEMA,
-    },
-  });
-
-  return parseOrRepairInteractionJson(
-    ai,
-    interaction,
-    INTERVIEW_EVAL_SCHEMA,
-    (raw) => ({
-      score: asNumber(raw.score, 0, 100, 70),
-      strengths: asString(raw.strengths),
-      constructiveFeedback: asString(raw.constructiveFeedback),
-      sampleStrongAnswer: asString(raw.sampleStrongAnswer),
-    }),
-    'interview answer evaluation',
-  );
+    return await parseOrRepairInteractionJson(
+      ai,
+      interaction,
+      INTERVIEW_EVAL_SCHEMA,
+      (raw) => ({
+        score: asNumber(raw.score, 0, 100, 70),
+        strengths: asString(raw.strengths),
+        constructiveFeedback: asString(raw.constructiveFeedback),
+        sampleStrongAnswer: asString(raw.sampleStrongAnswer),
+      }),
+      'interview answer evaluation',
+    );
+  } catch (err) {
+    throw normalizeGeminiError(err);
+  }
 }
 
 // 5C. AI Mock Interview - Final Performance Report
@@ -1192,107 +1194,114 @@ const INTERVIEW_REPORT_SCHEMA: Record<string, unknown> = {
   ],
 };
 
-export async function generateInterviewFinalReport(params: {
+export async function generateInterviewFinalReportClient(params: {
   jobRole: string;
   experienceLevel: string;
   focusArea: string;
   turns: InterviewTurnRecord[];
 }): Promise<InterviewFinalReport> {
-  const ai = getClient();
+  try {
+    const ai = getClient();
+    const interaction = await createInteractionWithFallback(ai, {
+      store: false,
+      system_instruction: `You are a hiring committee lead synthesizing a complete mock interview transcript into a balanced, motivating performance report. ${STRICT_JSON_DIRECTIVE}`,
+      input: `Synthesize the final mock interview performance report for:\nRole: ${params.jobRole}\nLevel: ${params.experienceLevel}\nFocus: ${params.focusArea}\n\nTurns & Per-Question Evaluations:\n${JSON.stringify(params.turns, null, 2)}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: INTERVIEW_REPORT_SCHEMA,
+      },
+    });
 
-  const interaction = await createInteractionWithFallback(ai, {
-    store: false,
-    system_instruction: `You are a hiring committee lead synthesizing a complete mock interview transcript into a balanced, motivating performance report. ${STRICT_JSON_DIRECTIVE}`,
-    input: `Synthesize the final mock interview performance report for:\nRole: ${params.jobRole}\nLevel: ${params.experienceLevel}\nFocus: ${params.focusArea}\n\nTurns & Per-Question Evaluations:\n${JSON.stringify(params.turns, null, 2)}`,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: INTERVIEW_REPORT_SCHEMA,
-    },
-  });
-
-  return parseOrRepairInteractionJson<InterviewFinalReport>(
-    ai,
-    interaction,
-    INTERVIEW_REPORT_SCHEMA,
-    (raw) => ({
-      overallScore: asNumber(raw.overallScore, 0, 100, 70),
-      communicationScore: asNumber(raw.communicationScore, 0, 100, 70),
-      technicalAccuracyScore: asNumber(raw.technicalAccuracyScore, 0, 100, 70),
-      problemSolvingScore: asNumber(raw.problemSolvingScore, 0, 100, 70),
-      verdict: asString(raw.verdict),
-      summary: asString(raw.summary),
-      keyStrengths: asStringArray(raw.keyStrengths),
-      priorityImprovements: asStringArray(raw.priorityImprovements),
-      nextSteps: asStringArray(raw.nextSteps),
-    }),
-    'mock interview final report',
-  );
+    return await parseOrRepairInteractionJson<InterviewFinalReport>(
+      ai,
+      interaction,
+      INTERVIEW_REPORT_SCHEMA,
+      (raw) => ({
+        overallScore: asNumber(raw.overallScore, 0, 100, 70),
+        communicationScore: asNumber(raw.communicationScore, 0, 100, 70),
+        technicalAccuracyScore: asNumber(raw.technicalAccuracyScore, 0, 100, 70),
+        problemSolvingScore: asNumber(raw.problemSolvingScore, 0, 100, 70),
+        verdict: asString(raw.verdict),
+        summary: asString(raw.summary),
+        keyStrengths: asStringArray(raw.keyStrengths),
+        priorityImprovements: asStringArray(raw.priorityImprovements),
+        nextSteps: asStringArray(raw.nextSteps),
+      }),
+      'mock interview final report',
+    );
+  } catch (err) {
+    throw normalizeGeminiError(err);
+  }
 }
 
-// 6. AI Career Chatbot (Streaming with Profile + History)
-export async function streamCareerChatResponse(params: {
+// 6. AI Career Chatbot (Direct Browser Streaming)
+export async function streamCareerChatResponseClient(params: {
   profile: UserProfile;
   latestResumeSummary?: string;
   history: ChatMessageRecord[];
   userMessage: string;
   onDelta: (chunk: string) => void;
 }): Promise<string> {
-  const ai = getClient();
+  try {
+    const ai = getClient();
 
-  const systemInstruction = `You are Career Intelligence Assistant, a deeply informed, supportive personal career strategist.
+    const systemInstruction = `You are Career Intelligence Assistant, a deeply informed, supportive personal career strategist.
 Always tailor your guidance to the user's real profile below:
 ${formatProfileContext(params.profile)}
 ${params.latestResumeSummary ? `\nLatest Resume Analysis Summary:\n${params.latestResumeSummary}` : ''}
 
 Keep answers practical, structured, encouraging, and directly relevant to their background and goals.`;
 
-  const inputTurns = [
-    ...params.history.slice(-16).map((msg) => ({
-      type: msg.role === 'user' ? ('user_input' as const) : ('model_output' as const),
-      content: [{ type: 'text' as const, text: msg.content }],
-    })),
-    {
-      type: 'user_input' as const,
-      content: [{ type: 'text' as const, text: params.userMessage }],
-    },
-  ];
+    const inputTurns = [
+      ...params.history.slice(-16).map((msg) => ({
+        type: msg.role === 'user' ? ('user_input' as const) : ('model_output' as const),
+        content: [{ type: 'text' as const, text: msg.content }],
+      })),
+      {
+        type: 'user_input' as const,
+        content: [{ type: 'text' as const, text: params.userMessage }],
+      },
+    ];
 
-  let stream;
-  try {
-    stream = await ai.interactions.create({
-      model: MODEL,
-      input: inputTurns,
-      system_instruction: systemInstruction,
-      stream: true,
-      store: false,
-    });
+    let stream;
+    try {
+      stream = await ai.interactions.create({
+        model: MODEL,
+        input: inputTurns,
+        system_instruction: systemInstruction,
+        stream: true,
+        store: false,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isQuotaOrUnavailable =
+        msg.includes('429') ||
+        msg.includes('RESOURCE_EXHAUSTED') ||
+        msg.includes('503') ||
+        msg.includes('UNAVAILABLE');
+      if (!isQuotaOrUnavailable) {
+        throw err;
+      }
+      stream = await ai.interactions.create({
+        model: MODEL_FALLBACK,
+        input: inputTurns,
+        system_instruction: systemInstruction,
+        stream: true,
+        store: false,
+      });
+    }
+
+    let fullReply = '';
+    for await (const event of stream) {
+      if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+        fullReply += event.delta.text;
+        params.onDelta(event.delta.text);
+      }
+    }
+
+    return fullReply.trim();
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const isQuotaOrUnavailable =
-      msg.includes('429') ||
-      msg.includes('RESOURCE_EXHAUSTED') ||
-      msg.includes('503') ||
-      msg.includes('UNAVAILABLE');
-    if (!isQuotaOrUnavailable) {
-      throw err;
-    }
-    stream = await ai.interactions.create({
-      model: MODEL_FALLBACK,
-      input: inputTurns,
-      system_instruction: systemInstruction,
-      stream: true,
-      store: false,
-    });
+    throw normalizeGeminiError(err);
   }
-
-  let fullReply = '';
-  for await (const event of stream) {
-    if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-      fullReply += event.delta.text;
-      params.onDelta(event.delta.text);
-    }
-  }
-
-  return fullReply.trim();
 }

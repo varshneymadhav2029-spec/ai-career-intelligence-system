@@ -60,6 +60,9 @@ export function AuthScreen({ theme, onToggleTheme, onAuthenticated }: AuthScreen
               <span className="font-display text-xl font-bold tracking-tight text-white">
                 Career Intelligence
               </span>
+              <p className="mt-1 text-xs font-medium tracking-wide text-violet-300">
+                Your Skills. Your Potential. Your Career. Powered by AI.
+              </p>
             </div>
 
             <div className="max-w-lg space-y-5">
@@ -96,9 +99,14 @@ export function AuthScreen({ theme, onToggleTheme, onAuthenticated }: AuthScreen
         {/* Right Authentication Form */}
         <div className="lg:col-span-6 flex flex-col justify-between p-6 sm:p-10 lg:p-14 bg-white dark:bg-[#0D172B]">
           <div className="flex items-center justify-between">
-            <span className="lg:hidden font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white">
-              Career Intelligence
-            </span>
+            <div className="lg:hidden">
+              <span className="block font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+                Career Intelligence
+              </span>
+              <p className="text-[11px] font-medium text-violet-600 dark:text-violet-400">
+                Your Skills. Your Potential. Your Career. Powered by AI.
+              </p>
+            </div>
             <div className="ml-auto">
               <button
                 type="button"
@@ -257,7 +265,7 @@ export function AuthScreen({ theme, onToggleTheme, onAuthenticated }: AuthScreen
           </div>
 
           <div className="text-xs text-slate-400 dark:text-slate-500">
-            Career Intelligence Workspace
+            Career Intelligence · Your Skills. Your Potential. Your Career. Powered by AI.
           </div>
         </div>
       </div>
