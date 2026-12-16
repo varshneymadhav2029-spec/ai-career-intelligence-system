@@ -1,0 +1,6 @@
+{
+  "name": "Career Intelligence",
+  "description": "Full-stack AI career platform featuring PDF resume analysis, cross-stream career recommendations, skill gap mapping, job exploration, mock interviews, and a personalized career assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
